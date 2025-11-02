@@ -70,7 +70,7 @@ function getVideoIdFromUrl(url) {
  */
 async function fetchVideoTitleFromOembed(videoUrl) {
     const videoId = getVideoIdFromUrl(videoUrl);
-    const fallbackTitle = `[ID: ${videoId || 'N/A'}]`;
+    const fallbackTitle = videoId ? videoId : 'N/A';
 
     try {
         // Construct the oEmbed endpoint URL
@@ -107,8 +107,6 @@ async function fetchVideoTitleFromOembed(videoUrl) {
  */
 async function getActiveYouTubeTab() {
     const tabs = await chrome.tabs.query({
-        active: true,
-        currentWindow: true,
         url: "*://www.youtube.com/watch?v=*" 
     });
 
@@ -404,8 +402,40 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                     result = await playNext();
                     break;
                 
-                // NOTE: The UPDATE_TITLE case (for the content script fallback) 
-                // is assumed to be present in your local file and working.
+                // --- UPDATE_TITLE: Content Script Fallback ---
+                case 'UPDATE_TITLE':
+                    const updatedTitle = request.title;
+                    const updatedUrl = request.url;
+                    
+                    const currentVideoId = getVideoIdFromUrl(updatedUrl);
+
+                    // Find the track in the playlist that matches the video ID
+                    // The track object should now have a unique 'id' property.
+                    const trackToUpdate = playlist.find(t => t.id === currentVideoId);
+                    
+                    if (trackToUpdate) {
+                        
+                        // 💥 CRITICAL FIX: Skip the update if the title is already stable/clean.
+                        // We check if the existing title still looks like a raw ID or a fetch error.
+                        if (trackToUpdate.title !== trackToUpdate.id && trackToUpdate.title !== 'N/A') {
+                            console.log(`Jukebox SW: Title already clean for ID ${currentVideoId}. Skipping content script update.`);
+                            return; 
+                        }
+                        
+                        // (KIV) Only proceed with the update if the new title is clean and better than the old one.
+                        /* if (updatedTitle && updatedTitle.length > 5 && updatedTitle !== currentTitle) {
+                            console.log(`Jukebox SW: Updating placeholder title for ID ${currentVideoId} to: ${updatedTitle}`);
+                            trackToUpdate.title = updatedTitle;
+                            await saveState();
+                            broadcastStateUpdate();
+                        } else {
+                            console.log(`Jukebox SW: Content script title not an improvement for ID ${currentVideoId}. Skipping.`);
+                        } */
+                        
+                    } else {
+                        console.warn(`Jukebox SW: Received title update for ID not found in playlist: ${currentVideoId}. URL: ${updatedUrl}`);
+                    }
+                    return;
                     
                 default:
                     result = { status: 'error', message: `Unknown command: ${request.command}` };

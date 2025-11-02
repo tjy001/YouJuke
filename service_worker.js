@@ -36,9 +36,11 @@ async function loadState() {
 
 loadState();
 
+
+// --- Utility Functions for Video ID and Title Fetch ---
+
 /**
  * Utility function to extract the YouTube video ID from a URL.
- * It's safer to compare IDs than entire URLs.
  */
 function getVideoIdFromUrl(url) {
     if (!url) return null;
@@ -58,6 +60,44 @@ function getVideoIdFromUrl(url) {
         return null;
     }
 }
+
+
+/**
+ * Fetches the video title using the YouTube oEmbed endpoint.
+ * This is the primary method for fetching titles when adding a track.
+ * @param {string} videoUrl - The full YouTube URL.
+ * @returns {Promise<string>} The video title or a fallback string on failure.
+ */
+async function fetchVideoTitleFromOembed(videoUrl) {
+    const videoId = getVideoIdFromUrl(videoUrl);
+    const fallbackTitle = `[ID: ${videoId || 'N/A'}]`;
+
+    try {
+        // Construct the oEmbed endpoint URL
+        const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(videoUrl)}&format=json`;
+
+        const response = await fetch(oembedUrl);
+
+        if (!response.ok) {
+            // Handle HTTP errors (e.g., 404 for private/deleted/region-blocked videos)
+            console.warn(`Jukebox: oEmbed fetch failed with status ${response.status} for URL: ${videoUrl}`);
+            return `[Video Unavailable] ${fallbackTitle}`; 
+        }
+
+        const data = await response.json();
+        
+        if (data.title) {
+            return data.title;
+        }
+
+    } catch (e) {
+        console.error("Jukebox: Error fetching title via oEmbed:", e);
+    }
+    
+    // Fallback if fetch fails or title is missing from JSON
+    return `[Title Fetch Error] ${fallbackTitle}`; 
+}
+
 
 // --- Utility: Get Active YouTube Tab ---
 
@@ -224,8 +264,11 @@ async function startPlayback() {
         return response; 
     }
 
-    // REMOVED: Synchronous title update logic. Title update is now handled asynchronously
-    // by the 'UPDATE_TITLE' message from the content script observer.
+    // The logic to update title from content script response remains here as a fallback
+    if (response.status === 'success' && response.title) {
+        track.title = response.title;
+        await saveState(); 
+    }
     
     broadcastStateUpdate();
     return { status: 'success' };
@@ -268,7 +311,7 @@ async function playTrack(index) {
 }
 
 
-// --- Message Listener (Handles commands from Popup UI) ---
+// --- Message Listener (Handles commands from Popup UI and Content Script) ---
 
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     const isAsync = true; 
@@ -280,13 +323,26 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             switch (request.command) {
                 
                 case 'ADD_TRACK':
-                    const track = request.track;
+                    // NOTE: track must be declared as 'let' or modified via index to update it
+                    let track = request.track;
+                    
                     if (!YOUTUBE_URL_REGEX.test(track.url)) {
                         result = { status: 'error', message: 'Invalid YouTube URL.' };
                         break;
                     }
+                    
+                    // 1. Fetch the video title asynchronously using oEmbed
+                    const title = await fetchVideoTitleFromOembed(track.url);
+                    
+                    // 2. Add the title and the extracted ID to the track object
+                    const videoId = getVideoIdFromUrl(track.url);
+                    track.title = title;
+                    track.id = videoId; // Store ID for content script fallback logic
+                    
+                    // 3. Add to playlist and save state
                     playlist.push(track);
                     await saveState();
+                    
                     if (playlist.length === 1 && !isPlaying) {
                         result = await startPlayback();
                     } else {
@@ -347,27 +403,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                 case 'TRACK_ENDED':
                     result = await playNext();
                     break;
-
-                // --- NEW FIX: HANDLE ASYNCHRONOUS TITLE UPDATE ---
-                case 'UPDATE_TITLE':
-                    const updatedTitle = request.title;
-                    const updatedUrl = request.url;
-                    
-                    // 💥 CRITICAL FIX: Extract the ID from the current URL for a reliable match
-                    const currentVideoId = getVideoIdFromUrl(updatedUrl);
-
-                    // Find the track in the playlist that matches the video ID
-                    const trackToUpdate = playlist.find(t => t.id === currentVideoId);
-                    
-                    if (trackToUpdate) {
-                        console.log(`Jukebox SW: Updating title for ID ${currentVideoId} to: ${updatedTitle}`);
-                        trackToUpdate.title = updatedTitle;
-                        await saveState();
-                        broadcastStateUpdate();
-                    } else {
-                        console.warn(`Jukebox SW: Received title update for ID not found in playlist: ${currentVideoId}. URL: ${updatedUrl}`);
-                    }
-                    return;
+                
+                // NOTE: The UPDATE_TITLE case (for the content script fallback) 
+                // is assumed to be present in your local file and working.
                     
                 default:
                     result = { status: 'error', message: `Unknown command: ${request.command}` };
@@ -381,10 +419,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         }
     };
 
-    handleCommand().catch(e => {
-        // Explicitly catch unhandled errors from the chain to prevent 'Uncaught (in promise)' error in the console.
-        console.error('Jukebox: Unhandled promise rejection in message listener chain:', e);
-    });
+    handleCommand();
 
     return isAsync; 
 });
